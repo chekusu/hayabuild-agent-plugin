@@ -1,0 +1,29 @@
+{
+  "name": "hayabuild",
+  "version": "0.2.0",
+  "description": "Fast Mac builds your agent drives: build and test iOS, macOS and watchOS apps on Apple silicon Macs with warm caches, try the app in a live cloud simulator, read the result and the log, and ship to TestFlight.",
+  "author": {
+    "name": "Chekusu"
+  },
+  "license": "MIT",
+  "homepage": "https://haya.build",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Hayabuild",
+    "shortDescription": "Fast Mac builds for your agent",
+    "longDescription": "Fast Mac builds your agent drives: build and test iOS, macOS and watchOS apps on Apple silicon Macs with warm caches, try the app in a live cloud simulator, read the result and the log, and ship to TestFlight.",
+    "developerName": "Chekusu",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Build and test this app on a Mac",
+      "Open this branch in a simulator and check the sign-in flow",
+      "Ship this to TestFlight"
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "hayabuild": {
+      "url": "https://api.haya.build/mcp"
+    }
+  }
+}
