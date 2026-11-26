@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const SLUG = "hayabuild";
 const TOOL_PREFIX = "hayabuild";
 const API_URL = "https://api.haya.build";
@@ -140,9 +140,12 @@ async function accessToken(force = false) {
       await saveJson(CONFIG_PATH, credentials);
       return credentials.accessToken;
     }
-    credentials = null;
-    await rm(CONFIG_PATH, { force: true });
-    return null;
+    if ((status === 400 || status === 401) && data.error === "invalid_grant") {
+      credentials = null;
+      await rm(CONFIG_PATH, { force: true });
+      return null;
+    }
+    throw new Error(`Sign-in refresh is temporarily unavailable (HTTP ${status}). Try again.`);
   })().finally(() => { refreshing = null; });
   return refreshing;
 }
