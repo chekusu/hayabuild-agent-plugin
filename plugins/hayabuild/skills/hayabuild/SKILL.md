@@ -50,6 +50,19 @@ number goes up by one by itself. Nothing is submitted for App Store review.
 - `agent_upload_off` means the person has not let agents upload this app: tell them they can allow it in the Hayabuild
   panel under Releases, or press Upload there themselves. Do not try another way.
 
+## Install on the person's own iPhone, without TestFlight
+
+For trying a change on a real device fast, `ci_install` with `app` (from `ci_release_apps`) and `ref` archives the app on
+a Mac, signs it for Release Testing (ad hoc) with the app's own key and returns `install.url`: once `ci_wait` says it
+succeeded, the person opens that link in Safari on the device and taps Install. No upload to App Store Connect, no
+processing wait, and the build number is not used up.
+
+- It installs only on devices the person enrolled. `ci_devices` lists them; `ci_devices` with `enroll: true` (or a
+  `no_devices` answer from `ci_install`) gives `enrollUrl`, which the person opens in Safari on the iPhone or iPad to
+  add it (a temporary profile that sends its identifier; nothing stays installed). Then run `ci_install` again.
+- A new device needs a new build: a build installs only on the devices listed in `install.devices`.
+- For UI checks without a device, the cloud simulators (`sim_open`, `sim_build`) are faster still.
+
 ## Release every merge automatically
 
 `ci_release_settings` with `autoRelease: true` makes every new commit on the app's release branch (the default branch
