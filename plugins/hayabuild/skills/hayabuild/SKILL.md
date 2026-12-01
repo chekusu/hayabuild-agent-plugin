@@ -63,6 +63,15 @@ processing wait, and the build number is not used up.
 - A new device needs a new build: a build installs only on the devices listed in `install.devices`.
 - For UI checks without a device, the cloud simulators (`sim_open`, `sim_build`) are faster still.
 
+## Test on the person's own iPhone yourself
+
+When the person has connected their iPhone through the Kumomado (云窗) app on it, you can drive it: `device_list` shows
+their phones; `device_open` starts a session; `device_install` with `app` and `ref` builds for that phone (a few minutes)
+and `device_wait` installs it there; `device_act` with `launch_app` opens it; `device_ui` (elements with refs),
+`device_screen` (a picture) and `device_act` (`tap`, `long_press`, `type`, `swipe`, `home`, `key`) test it. Only the
+person's own app: no other apps, no passcode, no SMS. `device_close` gives the phone back (the app stays on their own
+phone). If `device_list` is empty, tell the person how to connect one (its `next` says how), and use a simulator meanwhile.
+
 ## Release every merge automatically
 
 `ci_release_settings` with `autoRelease: true` makes every new commit on the app's release branch (the default branch
