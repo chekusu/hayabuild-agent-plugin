@@ -167,6 +167,12 @@ The person signs in with their Hayabuild account on their own device; you cannot
 asks the first time you use a tool. If you got this skill with the bridge instead, call the connect tool, give the
 person the link and code, then check the status until it reports connected.
 
+In a company cloud environment (one with `cloud-keys`, e.g. Claude Code or Codex in the cloud), this skill's `gh`
+signs the bridge in by itself: it trades the environment's short-lived key for a Hayabuild token of an hour, again
+whenever one runs out. The person links the environment to their account once: call `ci_cloud_env_link` with its
+name (`cloud-keys status` prints it) and let them confirm. `ci_cloud_envs` lists linked ones, `ci_cloud_env_unlink`
+stops one.
+
 ## Use `gh` and `git` as usual, on every git server
 
 This skill comes with its own `gh` (`gh.mjs` next to this file). Install it once per machine, first on PATH:

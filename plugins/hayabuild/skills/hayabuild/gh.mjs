@@ -85,16 +85,69 @@ function git(args, options = {}) {
 }
 const gitQuiet = (args, cwd) => git(args, { quiet: true, optional: true, cwd })
 
-function bridge(op, input = {}, { soft = false } = {}) {
+// ---------- signing in by itself in a company cloud environment ----------
+
+const API_URL = (process.env.HAYABUILD_API_URL || 'https://api.haya.build').replace(/\/$/, '')
+const BRIDGE_CREDENTIALS = process.env.HAYABUILD_CONFIG || join(homedir(), '.config', 'hayabuild', 'credentials.json')
+
+/**
+ * Where `cloud-keys` is (a company cloud environment: Claude Code or Codex in the cloud), sign the bridge in without
+ * the person: trade the environment's short-lived JWT from the company's key issuer for a Hayabuild access token of an
+ * hour at most (RFC 8693 token exchange at /oauth/token), kept where the bridge keeps its own. A sign-in the person made
+ * (with a refresh token) is never touched. The environment must be linked to the person once (ci_cloud_env_link).
+ * Returns true when it got a new token. The JWT goes over stdin, never on a command line.
+ */
+function cloudSignIn(force = false) {
+  if (process.env.HAYABUILD_NO_CLOUD_SIGNIN) return false
+  let saved = null
+  try { saved = JSON.parse(readFileSync(BRIDGE_CREDENTIALS, 'utf8')) } catch { /* none yet */ }
+  if (saved?.baseUrl === API_URL && saved.refreshToken) return false
+  if (!force && saved?.baseUrl === API_URL && saved.accessExpiresAt > Date.now() + 120_000) return false
+  const jwt = spawnSync('cloud-keys', ['jwt', new URL(API_URL).host], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  if (jwt.error || jwt.status !== 0 || !jwt.stdout.trim()) return false
+  const trade = `
+    import { chmodSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+    import { dirname } from 'node:path'
+    const [api, path] = process.argv.slice(1)
+    let jwt = ''; for await (const chunk of process.stdin) jwt += chunk
+    const body = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: jwt.trim(), subject_token_type: 'urn:ietf:params:oauth:token-type:jwt' })
+    const answer = await fetch(api + '/oauth/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body })
+    const data = await answer.json().catch(() => ({}))
+    if (!answer.ok || !data.access_token) { process.stderr.write(data.error_description || data.error || 'HTTP ' + answer.status); process.exit(1) }
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    const temp = path + '.' + process.pid + '.tmp'
+    writeFileSync(temp, JSON.stringify({ clientId: 'cloud', accessToken: data.access_token, accessExpiresAt: Date.now() + data.expires_in * 1000, baseUrl: api, cloud: true }), { mode: 0o600 })
+    renameSync(temp, path)
+  `
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', trade, API_URL, BRIDGE_CREDENTIALS], { input: jwt.stdout, encoding: 'utf8' })
+  if (run.status !== 0) { cloudRefusal = (run.stderr || '').trim().slice(0, 300); return false }
+  return true
+}
+let cloudRefusal = ''
+
+function bridge(op, input = {}, options = {}) {
+  cloudSignIn()
+  const first = callBridge(op, input, { ...options, soft: true, raw: true })
+  if (first?.ok) return first.result
+  // An hour's token ran out or was revoked mid-way: trade once more and try again.
+  if (first?.notConnected && cloudSignIn(true)) return callBridge(op, input, options)
+  return callBridge(op, input, options, first)
+}
+
+function callBridge(op, input = {}, { soft = false, raw = false } = {}, previous = null) {
   if (!BRIDGE) return soft ? null : die('The Hayabuild plugin\'s bridge (scripts/hayabuild-mcp.mjs) is not next to this skill: reinstall the Hayabuild plugin.')
-  const run = spawnSync(process.execPath, [BRIDGE, 'call', 'gh_bridge', JSON.stringify({ op, ...input })], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const run = previous?.run ?? spawnSync(process.execPath, [BRIDGE, 'call', 'gh_bridge', JSON.stringify({ op, ...input })], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   const text = (run.stdout || '').trim()
   let answer = null
   try { answer = JSON.parse(text) } catch { /* not JSON: an error */ }
+  if (raw) return answer?.status === 'ok' ? { ok: true, result: answer.result } : { run, notConnected: answer?.connected === false || /not connected|sign in|login/i.test(answer?.error || text) }
   if (answer?.status === 'ok') return answer.result
   if (soft) return null
   const why = answer?.error || text || (run.stderr || '').trim() || `exit ${run.status}`
-  if (/not connected|sign in|login/i.test(why)) die(`Hayabuild is not connected on this machine: node "${BRIDGE}" login (the person signs in on their own device).\n${why}`)
+  if (/not connected|sign in|login/i.test(why)) {
+    if (cloudRefusal) die(`This cloud environment could not sign in to Hayabuild by itself: ${cloudRefusal}\nThe person links it once with the ci_cloud_env_link tool (its name: cloud-keys status), or signs in with node "${BRIDGE}" login.`)
+    die(`Hayabuild is not connected on this machine: node "${BRIDGE}" login (the person signs in on their own device).\n${why}`)
+  }
   die(why)
 }
 
