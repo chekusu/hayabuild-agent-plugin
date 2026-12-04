@@ -88,7 +88,9 @@ const gitQuiet = (args, cwd) => git(args, { quiet: true, optional: true, cwd })
 // ---------- signing in by itself in a company cloud environment ----------
 
 const API_URL = (process.env.HAYABUILD_API_URL || 'https://api.haya.build').replace(/\/$/, '')
-const BRIDGE_CREDENTIALS = process.env.HAYABUILD_CONFIG || join(homedir(), '.config', 'hayabuild', 'credentials.json')
+// Where the bridge keeps its sign-in (its defaultConfigPath: Grok Bot keeps /workspace across rebuilds).
+const BRIDGE_CREDENTIALS = process.env.HAYABUILD_CONFIG
+  || (existsSync('/workspace') ? '/workspace/hayabuild-config/credentials.json' : join(homedir(), '.config', 'hayabuild', 'credentials.json'))
 
 /**
  * Where `cloud-keys` is (a company cloud environment: Claude Code or Codex in the cloud), sign the bridge in without
