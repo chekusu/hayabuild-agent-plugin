@@ -11,8 +11,9 @@ failed, fix the code, run again.
 
 ## The loop
 
-1. **Push first.** The Mac checks out what is on GitHub, not your working tree. Commit and push the branch, then use
-   that branch (or the commit SHA) as `ref`.
+1. **Push first.** The Mac checks out what is on the git server (GitHub, or a Forgejo connected to Hayabuild), not your
+   working tree. Commit and push the branch, then use that branch (or the commit SHA) as `ref`. A Forgejo repository
+   is named by its URL, e.g. `https://git.chekusu.com/owner/name`.
 2. **Start:** `ci_run` with `repo` (owner/name), `ref` and `command`, the repository's own build or test command. For
    Xcode, keep the build products warm:
 
