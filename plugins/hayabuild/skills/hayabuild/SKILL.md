@@ -11,9 +11,10 @@ failed, fix the code, run again.
 
 ## The loop
 
-1. **Push first.** The Mac checks out what is on the git server (GitHub, or a Forgejo connected to Hayabuild), not your
-   working tree. Commit and push the branch, then use that branch (or the commit SHA) as `ref`. A Forgejo repository
-   is named by its URL, e.g. `https://git.chekusu.com/owner/name`.
+1. **Push first.** The Mac checks out what is on the git server (GitHub, or a Forgejo or GitLab connected to Hayabuild),
+   not your working tree. Commit and push the branch, then use that branch (or the commit SHA) as `ref`. A Forgejo or
+   GitLab repository is named by its URL, e.g. `https://git.chekusu.com/owner/name`. When Hayabuild cannot reach the
+   git server at all, upload the code instead (next section).
 2. **Start:** `ci_run` with `repo` (owner/name), `ref` and `command`, the repository's own build or test command. For
    Xcode, keep the build products warm:
 
@@ -31,6 +32,33 @@ failed, fix the code, run again.
 
 `ci_list` shows recent runs, `ci_status` one run, `ci_cancel` stops one, `ci_retry` runs one again as it was, and
 `ci_capacity` says how busy the Macs are. `ci_usage` gives this month's build minutes and plan; when the free minutes run out it (and `ci_run`) return `cardUrl`, a one-time link where the person saves a card at no charge: hand it to them. To buy build hours (packs of 1, 3, 5, 10 or 20 h that never expire) or the monthly plan, `ci_top_up` returns a one-time Stripe Checkout link; prices are in `ci_usage` (`hourPacks`). Hand the link to the person.
+
+## Connect the person's own GitLab, Forgejo or Gitea
+
+For a repository on a GitLab (gitlab.com or self-managed), Forgejo or Gitea that the internet can reach:
+
+1. `ci_git_source_connect` with `kind` and `url` (the server). Give the person the link: they paste an access token
+   there (GitLab: scope `api`, role Maintainer). Never ask for the token in the chat. `ci_git_source_status` with the
+   `linkId` says when it is connected.
+2. `ci_git_repo_connect` with the repository's URL. Hayabuild adds its push webhook there, so every push runs the
+   checks in the repository's `hayabuild.json` and reports them as commit statuses, like on GitHub.
+3. `ci_run` takes that repository by its URL. `ci_git_sources` lists what is connected.
+
+## Code behind a company VPN (or not pushed anywhere)
+
+Hayabuild's servers cannot reach a git server inside a company network (a self-managed GitLab behind a VPN, say). When
+you run on a machine that can (the person's work computer), send the code from there:
+
+1. `ci_upload` with `name` (`git remote get-url origin`) and `sha` (`git rev-parse HEAD`). It returns a one-time `url`
+   (valid an hour) and `howTo`, the exact commands.
+2. In the checkout, run them: `git archive` packs the working tree (committed and uncommitted changes; `git add` new
+   files first) into a .tar.gz with one top folder, and `curl -T <file> <url>` uploads it. The link carries its own key.
+   At most about 95 MB: build products and dependencies stay out.
+3. `ci_run` with `upload` (the id) and `command` instead of `repo` and `ref`; then `ci_wait` as usual. `ci_retry` builds
+   the same upload again; it is kept for a day. Upload again after you change the code.
+
+Nothing is written back to that git server: report the result yourself where the person works (for a GitLab merge
+request, `glab mr note <iid> -m "…"`). Do not try to make the git server reachable from outside.
 
 ## When a check or upload on a commit fails
 
