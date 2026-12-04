@@ -33,12 +33,12 @@ failed, fix the code, run again.
 `ci_list` shows recent runs, `ci_status` one run, `ci_cancel` stops one, `ci_retry` runs one again as it was, and
 `ci_capacity` says how busy the Macs are. `ci_usage` gives this month's build minutes and plan; when the free minutes run out it (and `ci_run`) return `cardUrl`, a one-time link where the person saves a card at no charge: hand it to them. To buy build hours (packs of 1, 3, 5, 10 or 20 h that never expire) or the monthly plan, `ci_top_up` returns a one-time Stripe Checkout link; prices are in `ci_usage` (`hourPacks`). Hand the link to the person.
 
-## Connect the person's own GitLab, Forgejo or Gitea
+## Connect the person's own GitLab, Bitbucket, Forgejo or Gitea
 
-For a repository on a GitLab (gitlab.com or self-managed), Forgejo or Gitea that the internet can reach:
+For a repository on a GitLab (gitlab.com or self-managed), Bitbucket Cloud, Forgejo or Gitea that the internet can reach:
 
 1. `ci_git_source_connect` with `kind` and `url` (the server). Give the person the link: they paste an access token
-   there (GitLab: scope `api`, role Maintainer). Never ask for the token in the chat. `ci_git_source_status` with the
+   there (GitLab: scope `api`, role Maintainer; Bitbucket: an access token with repository write and webhooks). Never ask for the token in the chat. The person can also connect one in the Hayabuild panel under Git servers. `ci_git_source_status` with the
    `linkId` says when it is connected.
 2. `ci_git_repo_connect` with the repository's URL. Hayabuild adds its push webhook there, so every push runs the
    checks in the repository's `hayabuild.json` and reports them as commit statuses, like on GitHub.
