@@ -172,9 +172,9 @@ function locate(repoFlag) {
   if (repoFlag) {
     if (/^[\w.-]+\/[\w.-]+$/.test(repoFlag) && !inGit) {
       const where = bridge('where', { repo: repoFlag }, { soft: true })
-      return where ?? { backend: 'github', repo: repoFlag }
+      return where ?? { backend: onArtifacts(repoFlag) ? 'unreachable' : 'github', repo: repoFlag }
     }
-    return bridge('where', { repo: repoFlag, agent: inGit ? gitQuiet(['config', '--get', 'hayabuild.agent']) : undefined }, { soft: true }) ?? { backend: 'github', repo: repoFlag }
+    return bridge('where', { repo: repoFlag, agent: inGit ? gitQuiet(['config', '--get', 'hayabuild.agent']) : undefined }, { soft: true }) ?? { backend: onArtifacts(repoFlag) ? 'unreachable' : 'github', repo: repoFlag }
   }
   if (!inGit) return { backend: 'none' }
   const cached = gitQuiet(['config', '--get', 'hayabuild.backend'])
@@ -183,7 +183,7 @@ function locate(repoFlag) {
   if (!remote) return { backend: 'none' }
   const agent = gitQuiet(['config', '--get', 'hayabuild.agent']) || undefined
   const where = bridge('where', { remote, agent }, { soft: true })
-  if (!where) return { backend: cached === 'artifacts' ? 'unreachable' : 'github' }
+  if (!where) return { backend: cached === 'artifacts' || onArtifacts(remote) ? 'unreachable' : 'github' }
   git(['config', 'hayabuild.backend', where.backend === 'artifacts' ? 'artifacts' : 'github'], { quiet: true, optional: true })
   return where
 }
@@ -444,11 +444,24 @@ function credential(args) {
 
 // ---------- gh repo clone ----------
 
+/** A remote or repository id that is plainly on Cloudflare Artifacts, which only Hayabuild answers for. */
+function onArtifacts(value) {
+  if (/^artifacts:/.test(value || '')) return true
+  try { return new URL(value).hostname.endsWith('.artifacts.cloudflare.net') } catch { return false }
+}
+
+/** Why Hayabuild could not answer for an Artifacts repository, and what to do. */
+function unreachable() {
+  if (cloudRefusal) die(`This repository is on Cloudflare Artifacts, which Hayabuild answers for, and this cloud environment could not sign in by itself: ${cloudRefusal}\nThe person links it once with the Hayabuild tool ci_cloud_env_link (its name: cloud-keys status).`)
+  die(`This repository is on Cloudflare Artifacts, which Hayabuild answers for, and Hayabuild cannot be reached right now or this machine is not signed in: node "${BRIDGE}" login (the person signs in on their own device), then try again.`)
+}
+
 function clone(args) {
   const { flags, rest } = parse(args)
   const [repo, dir] = rest
   if (!repo) return passthrough(['repo', 'clone', ...args])
   const where = bridge('where', { repo }, { soft: true })
+  if (!where && onArtifacts(repo)) unreachable()
   if (!where || where.backend !== 'artifacts') return passthrough(['repo', 'clone', ...args])
   const agent = process.env.HAYABUILD_AGENT?.toLowerCase() || `agent-${randomBytes(4).toString('hex')}`
   const fork = bridge('fork', { repo: where.repo, agent })
@@ -484,5 +497,5 @@ const { flags: top } = parse(args.filter((a, i) => a === '-R' || a === '--repo' 
 const repoFlag = flag(top, 'repo', 'R')
 const where = locate(repoFlag)
 if (where.backend === 'artifacts') artifacts(where, args.filter((a, i) => !(a === '-R' || a === '--repo' || a.startsWith('--repo=') || args[i - 1] === '-R' || args[i - 1] === '--repo')))
-else if (where.backend === 'unreachable') die('This clone is on a repository Hayabuild hosts, and Hayabuild cannot be reached right now (or this machine is not signed in): try again in a moment.')
+else if (where.backend === 'unreachable') unreachable()
 else passthrough(args)
