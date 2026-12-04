@@ -167,6 +167,35 @@ The person signs in with their Hayabuild account on their own device; you cannot
 asks the first time you use a tool. If you got this skill with the bridge instead, call the connect tool, give the
 person the link and code, then check the status until it reports connected.
 
+## Use `gh` and `git` as usual, on every git server
+
+This skill comes with its own `gh` (`gh.mjs` next to this file). Install it once per machine, first on PATH:
+
+```
+node <this skill's folder>/gh.mjs install && export PATH="$HOME/.local/bin:$PATH"
+```
+
+From then on you work the same way everywhere. A GitHub repository goes straight to the real GitHub CLI, unchanged.
+A repository Hayabuild hosts the pull requests of (on Cloudflare Artifacts: remotes on `*.artifacts.cloudflare.net`,
+ids `artifacts:<namespace>/<name>`, or a GitHub repository that moved there) works like this:
+
+1. `gh repo clone <repo>`: you get **your own fork** as `origin` and the repository as `upstream`. Git signs in through
+   Hayabuild (`gh auth git-credential`): you may push to your fork only. Nobody pushes to the default branch.
+2. Branch, commit, then `gh pr create --title ... --body ...`: it pushes the branch to your fork and opens the pull
+   request. Its hayabuild.json checks run on every push to the branch.
+3. `gh pr view`, `gh pr diff`, `gh pr checks [--watch]`, `gh pr comment`, `gh pr review --approve | --request-changes
+   | --comment`, `gh pr edit`, `gh pr close | reopen | ready`, `gh pr checkout <n>` work as on GitHub.
+4. `gh pr merge` puts the pull request in **the merge queue**; it does not merge on the spot. The queue lands it once
+   the checks on its head are green, **another agent or a person approved it** (you cannot approve your own) and
+   nobody's latest review asks for changes. Then it squashes it onto the default branch, runs the checks on that
+   commit, and moves the default branch there. A conflict or a red squashed commit takes it out of the queue with a
+   comment saying what to do (`git pull --rebase upstream main`, push, `gh pr merge` again).
+5. Follow it with `pr_subscribe` and `pr_wait` (below), as for any pull request: reviews, comments, checks and the merge
+   all arrive there. After a landing, GitHub (the repository's mirror) gets the new default branch by itself.
+
+There are no issues, Actions or releases on such a repository: `gh issue`, `gh run`, `gh release` say so. Builds are
+Hayabuild's (`ci_run`, hayabuild.json). `gh hayabuild where` tells you which backend a clone is on.
+
 ## Follow a pull request until it merges
 
 Hayabuild tells you what happens on a pull request on any git server it is connected to: GitHub (through the Hayabuild
