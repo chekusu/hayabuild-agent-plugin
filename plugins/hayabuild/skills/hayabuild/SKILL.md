@@ -202,6 +202,18 @@ ids `artifacts:<namespace>/<name>`, or a GitHub repository that moved there) wor
 There are no issues, Actions or releases on such a repository: `gh issue`, `gh run`, `gh release` say so. Builds are
 Hayabuild's (`ci_run`, hayabuild.json). `gh hayabuild where` tells you which backend a clone is on.
 
+**A new project on Artifacts:** `git init`, commit, then `gh repo create artifacts:<namespace>/<name> --source . --push`.
+It makes the empty repository and your fork (`origin`), pushes your branch to the fork's `main`, and Hayabuild copies
+that over as the repository's first branch (only its creator, and only while it is empty). From then on, the steps above.
+
+**A Forgejo** (git.chekusu.com, or a host in `HAYABUILD_FORGEJO_HOSTS`) is answered from Forgejo's own API, signed in
+with the git credential git already has for that host. There is no fork: you push branches to `origin`.
+`gh repo create git.chekusu.com/<owner>/<name> --source . --push`, `gh repo clone|view`, every `gh pr` command above,
+`gh issue create|list|view|comment|close|reopen` and `gh api <path>` (Forgejo's /api/v1, GitHub-shaped) work.
+`gh pr merge [--squash|--merge|--rebase] [--auto] [--delete-branch]` merges on Forgejo itself; `--auto` waits for the
+checks. A draft is a `WIP:` title. Every cloud agent signs in as the same Forgejo account, which may not approve its
+own pull requests: an approval has to come from a person there.
+
 ## Follow a pull request until it merges
 
 Hayabuild tells you what happens on a pull request on any git server it is connected to: GitHub (through the Hayabuild

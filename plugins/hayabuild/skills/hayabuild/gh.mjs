@@ -2,7 +2,9 @@
 /**
  * Hayabuild's `gh`: the GitHub CLI for every git server Hayabuild runs, so an agent works the same way everywhere.
  *
- * A repository on GitHub goes straight to the real `gh`, untouched. A repository Hayabuild hosts the pull requests of
+ * A repository on GitHub goes straight to the real `gh`, untouched. A repository on a Forgejo (git.chekusu.com, or any
+ * host in HAYABUILD_FORGEJO_HOSTS) is answered here from Forgejo's own API, signed in with the git credential git
+ * already has for that host. A repository Hayabuild hosts the pull requests of
  * (Cloudflare Artifacts) is answered by Hayabuild through this plugin's bridge (the gh_bridge tool): each agent works
  * in its own fork, `gh pr create` opens a pull request from it, `gh pr merge` puts it in Hayabuild's merge queue,
  * which lands it on the default branch once its checks are green and another agent or a person approved it.
@@ -12,6 +14,8 @@
  *   gh hayabuild where           which backend this clone is on, and its fork
  *   gh hayabuild setup           make this clone (e.g. a GitHub clone of a repository that moved) use its own fork
  *   gh hayabuild import <owner/name>   move a GitHub repository onto Artifacts (GitHub stays its one-way mirror)
+ *   gh repo create artifacts:<owner>/<name> [--source . --push]          a new repository on Artifacts
+ *   gh repo create git.chekusu.com/<owner>/<name> [--source . --push]    a new repository on a Forgejo
  *
  * No dependencies; Node 18+. Design and the command table: haya.build docs/handoff/gh-compat.md.
  */
@@ -163,12 +167,25 @@ function agentKey(cwd) {
   return key
 }
 
+/** Outside any clone (gh pr view -R …): one agent key for this machine, kept in ~/.config/hayabuild/agent. */
+function machineAgent() {
+  if (process.env.HAYABUILD_AGENT) return process.env.HAYABUILD_AGENT.toLowerCase()
+  const file = join(CONFIG_DIR, 'agent')
+  try { const known = readFileSync(file, 'utf8').trim(); if (known) return known } catch { /* none yet */ }
+  const key = `agent-${randomBytes(4).toString('hex')}`
+  mkdirSync(CONFIG_DIR, { recursive: true })
+  writeFileSync(file, `${key}\n`)
+  return key
+}
+
 const credentialHelper = (agent) => `!node "${SELF}" auth git-credential --agent ${agent}`
 const remoteBase = (remote) => { const u = new URL(remote); return `${u.origin}${u.pathname.replace(/\/[^/]*$/, '')}` }
 
 /** Which backend the clone in `cwd` (or `-R repo`) is on: cached in git config hayabuild.backend once known. */
 function locate(repoFlag) {
   const inGit = Boolean(gitQuiet(['rev-parse', '--git-dir']))
+  const forgejo = forgejoRepo(repoFlag || (inGit ? (gitQuiet(['config', '--get', 'remote.upstream.url']) || gitQuiet(['config', '--get', 'remote.origin.url'])) : null))
+  if (forgejo) return { backend: 'forgejo', ...forgejo }
   if (repoFlag) {
     if (/^[\w.-]+\/[\w.-]+$/.test(repoFlag) && !inGit) {
       const where = bridge('where', { repo: repoFlag }, { soft: true })
@@ -302,8 +319,10 @@ function artifacts(where, args) {
   if (group === 'repo' && command === 'sync') { git(['fetch', 'upstream']); return out(`Fetched upstream. Bring your branch up to date: git rebase upstream/${where.defaultBranch}`) }
   if (group !== 'pr') return unsupported(args)
 
-  if (!gitQuiet(['config', '--get', 'hayabuild.agent']) || !where.fork) setup(where)
-  const agent = agentKey()
+  const inGit = Boolean(gitQuiet(['rev-parse', '--git-dir']))
+  if (!inGit && ['create', 'checkout'].includes(command)) die(`gh pr ${command} works in a clone: gh repo clone ${repo} first.`)
+  if (inGit && (!gitQuiet(['config', '--get', 'hayabuild.agent']) || !where.fork)) setup(where)
+  const agent = inGit ? agentKey() : machineAgent()
   switch (command) {
     case 'create': {
       const { flags } = parse(more, ['draft', 'd', 'fill', 'f', 'fill-first', 'web', 'w'])
@@ -419,7 +438,7 @@ function artifacts(where, args) {
 }
 
 function unsupported(args) {
-  die(`gh ${args.slice(0, 2).join(' ')} is not available on this repository: it lives on Cloudflare Artifacts, where Hayabuild keeps the pull requests (gh pr create/list/view/diff/checks/comment/review/merge/close/reopen/ready/edit/checkout, gh repo view/fork/sync). Checks run through Hayabuild (hayabuild.json); there are no issues, Actions or releases here.`, 2)
+  die(`gh ${args.slice(0, 2).join(' ')} is not available on this repository: it lives on Cloudflare Artifacts, where Hayabuild keeps the pull requests (gh pr create/list/view/diff/checks/comment/review/merge/close/reopen/ready/edit/checkout, gh repo create/view/fork/sync). Checks run through Hayabuild (hayabuild.json); there are no issues, Actions or releases here.`, 2)
 }
 
 // ---------- gh auth git-credential ----------
@@ -460,6 +479,12 @@ function clone(args) {
   const { flags, rest } = parse(args)
   const [repo, dir] = rest
   if (!repo) return passthrough(['repo', 'clone', ...args])
+  const fj = forgejoRepo(repo)
+  if (fj) {
+    const target = dir || fj.repo.split('/').pop()
+    git(['clone', '-q', ...(flags.depth ? ['--depth', String(flags.depth)] : []), `https://${fj.host}/${fj.repo}.git`, target])
+    return out(`Cloned ${fj.host}/${fj.repo} into ${target}. Branch, commit, then gh pr create as usual: it pushes the branch to origin.`)
+  }
   const where = bridge('where', { repo }, { soft: true })
   if (!where && onArtifacts(repo)) unreachable()
   if (!where || where.backend !== 'artifacts') return passthrough(['repo', 'clone', ...args])
@@ -477,12 +502,418 @@ function clone(args) {
   out(`Cloned ${where.repo} into ${target}: origin is your own fork (${fork.fork}), upstream the repository. Branch, commit, git push, gh pr create as usual.`)
 }
 
+// ---------- Forgejo ----------
+
+/** Hosts answered as Forgejo: HAYABUILD_FORGEJO_HOSTS (comma separated), Chekusu's own by default. */
+const FORGEJO_HOSTS = (process.env.HAYABUILD_FORGEJO_HOSTS || 'git.chekusu.com').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)
+
+/** { host, repo: owner/name } when `value` (a remote URL, host/owner/name) is on a Forgejo, otherwise null. */
+function forgejoRepo(value) {
+  if (!value) return null
+  const text = String(value).trim().replace(/\.git$/, '').replace(/\/$/, '')
+  let host = null, path = null
+  const ssh = /^(?:ssh:\/\/)?[^@/]+@([^:/]+)(?::\d+)?[:/](.+)$/.exec(text)
+  if (/^https?:\/\//.test(text)) { try { const u = new URL(text); host = u.hostname; path = u.pathname.replace(/^\//, '') } catch { return null } }
+  else if (ssh) { host = ssh[1]; path = ssh[2] }
+  else { const m = /^([^/]+\.[^/]+)\/(.+)$/.exec(text); if (m) { host = m[1]; path = m[2] } }
+  if (!host || !FORGEJO_HOSTS.includes(host.toLowerCase())) return null
+  const parts = path.split('/').filter(Boolean)
+  if (parts.length !== 2) return null
+  return { host: host.toLowerCase(), repo: `${parts[0]}/${parts[1]}` }
+}
+
+/** The git credential git has for the host (cloud-keys in a company cloud environment, or the person's own helper). */
+function forgejoAuth(host) {
+  const run = spawnSync('git', ['credential', 'fill'], { input: `protocol=https\nhost=${host}\n\n`, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+  const fields = Object.fromEntries((run.stdout || '').split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+  if (run.status !== 0 || !fields.password) die(`No git credential for ${host}: set up one (git credential helper) that can push there, then try again.`)
+  return `Basic ${Buffer.from(`${fields.username || 'x'}:${fields.password}`).toString('base64')}`
+}
+
+let forgejoAuthCache = null
+/** Forgejo's API (/api/v1) through curl: the credential goes over stdin, never on a command line. */
+function fj(where, method, path, body, { soft = false, raw = false } = {}) {
+  forgejoAuthCache ??= forgejoAuth(where.host)
+  const url = /^https?:\/\//.test(path) ? path : `https://${where.host}/api/v1/${path.replace(/^\//, '')}`
+  const config = [`header = "Authorization: ${forgejoAuthCache}"`, 'header = "Accept: application/json"']
+  const argv = ['-sS', '-K', '-', '-X', method, '-w', '\n%{http_code}', url]
+  // The body goes in the same config on stdin (curl reads one stdin), as a quoted string.
+  if (body !== undefined) config.push('header = "content-type: application/json"', `data-binary = ${JSON.stringify(JSON.stringify(body))}`)
+  const input = `${config.join('\n')}\n`
+  const run = spawnSync('curl', argv, { input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  if (run.error) die('gh needs curl for Forgejo repositories.')
+  const text = run.stdout || ''
+  const cut = text.lastIndexOf('\n')
+  const status = Number(text.slice(cut + 1)) || 0
+  // Forgejo can echo a credential it refused: mask it before anything prints it.
+  const payload = redact(text.slice(0, cut))
+  if (raw) return { status, text: payload }
+  let data = null
+  try { data = payload ? JSON.parse(payload) : null } catch { data = payload }
+  if (status >= 200 && status < 300) return data
+  if (soft) return null
+  const why = String(data?.message ?? payload ?? '').slice(0, 400)
+  die(`${where.host}: ${method} ${path} → HTTP ${status || 'error'}${why ? `: ${why}` : ''}`)
+}
+
+/** A JWT, a Basic/token header or a token=… parameter in text from a server, masked. */
+const redact = (text) => String(text)
+  .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '<token>')
+  .replace(/((?:basic|bearer|token)\s+)[\w+/=.-]{12,}/gi, '$1<token>')
+  .replace(/((?:access_)?token=)[\w.-]{12,}/gi, '$1<token>')
+
+const fjState = (p) => (p.merged ? 'MERGED' : p.state === 'closed' ? 'CLOSED' : 'OPEN')
+const WIP = /^\s*(?:\[wip\]|wip:)\s*/i
+
+function fjJson(p, extra = {}) {
+  return {
+    number: p.number, title: p.title, body: p.body ?? '', state: fjState(p), url: p.html_url, isDraft: Boolean(p.draft) || WIP.test(p.title),
+    headRefName: p.head?.ref, headRefOid: p.head?.sha, baseRefName: p.base?.ref, author: { login: p.user?.login }, mergeable: p.mergeable ? 'MERGEABLE' : 'CONFLICTING',
+    createdAt: p.created_at, updatedAt: p.updated_at, mergeCommit: p.merge_commit_sha ? { oid: p.merge_commit_sha } : null, labels: (p.labels || []).map((l) => ({ name: l.name })),
+    ...extra,
+  }
+}
+
+function fjCurrent(where) {
+  const branch = git(['branch', '--show-current'])
+  const open = fj(where, 'GET', `repos/${where.repo}/pulls?state=open&limit=50`)
+  const head = gitQuiet(['rev-parse', 'HEAD'])
+  // A merged pull request whose branch was deleted keeps only refs/pull/<n>/head: find it by its last commit then.
+  const found = open.find((p) => p.head?.ref === branch) ?? fj(where, 'GET', `repos/${where.repo}/pulls?state=all&limit=50`).find((p) => p.head?.ref === branch || (head && p.head?.sha === head))
+  if (!found) die(`no pull request found for branch "${branch}": gh pr create first, or name its number`)
+  return found.number
+}
+const fjNumber = (where, rest) => {
+  if (rest[0] === undefined) return fjCurrent(where)
+  const m = /(\d+)\/?$/.exec(rest[0])
+  if (!m) die(`"${rest[0]}" is not a pull request number`)
+  return Number(m[1])
+}
+
+function fjChecks(where, sha) {
+  const s = fj(where, 'GET', `repos/${where.repo}/commits/${sha}/status`, undefined, { soft: true }) || { statuses: [] }
+  return (s.statuses || []).map((k) => ({ name: k.context, state: k.status, url: k.target_url, description: k.description }))
+}
+
+function forgejo(where, args) {
+  const [group, command, ...more] = args
+  const repo = where.repo
+  const R = `repos/${repo}`
+  if (group === 'repo' && command === 'view') {
+    const { flags } = parse(more, ['web', 'w'])
+    const r = fj(where, 'GET', R)
+    const view = { nameWithOwner: r.full_name, url: r.html_url, defaultBranchRef: { name: r.default_branch }, isPrivate: r.private, isEmpty: r.empty, description: r.description, sshUrl: r.ssh_url, viewerPermission: r.permissions?.admin ? 'ADMIN' : r.permissions?.push ? 'WRITE' : 'READ' }
+    if (flags.json !== undefined) return printJson(flags, view)
+    return out(`${r.full_name} (Forgejo, ${where.host})\n${r.description || ''}\nurl: ${r.html_url}\ndefault branch: ${r.default_branch}${r.empty ? ' (empty)' : ''}${r.private ? '\nprivate' : ''}`)
+  }
+  if (group === 'repo' && command === 'sync') { git(['fetch', 'origin']); return out('Fetched origin.') }
+  if (group === 'api') return fjApi(where, [command, ...more].filter((a) => a !== undefined))
+  if (group === 'issue') return fjIssue(where, command, more)
+  if (group !== 'pr') die(`gh ${args.slice(0, 2).join(' ')} is not available for ${where.host}/${repo} (Forgejo) here: gh pr …, gh issue create/list/view/comment/close/reopen, gh repo create/view/clone/sync and gh api work. Builds and checks run through Hayabuild (hayabuild.json).`, 2)
+
+  switch (command) {
+    case 'create': {
+      const { flags } = parse(more, ['draft', 'd', 'fill', 'f', 'fill-first', 'web', 'w'])
+      const branch = flag(flags, 'head', 'H') || git(['branch', '--show-current'])
+      const base = flag(flags, 'base', 'B') || fj(where, 'GET', R).default_branch
+      if (!branch || branch === base) die(`Work on a branch of your own, not ${base}: git switch -c <name>, commit, then gh pr create.`)
+      const fill = flags.fill || flags.f || flags['fill-first']
+      let title = flag(flags, 'title', 't') ?? (fill ? git(['log', '-1', '--format=%s']) : undefined)
+      if (!title) die('gh pr create needs --title (or --fill) here.')
+      if ((flags.draft || flags.d) && !WIP.test(title)) title = `WIP: ${title}`
+      const body = bodyOf(flags) ?? (fill ? git(['log', '-1', '--format=%b']) : '')
+      if (!flag(flags, 'head', 'H')) git(['push', '-q', '-u', 'origin', `HEAD:refs/heads/${branch}`])
+      const made = fj(where, 'POST', `${R}/pulls`, { title, body, head: branch, base }, { raw: true })
+      if (made.status === 409 || /already exists/i.test(made.text)) {
+        const found = fj(where, 'GET', `${R}/pulls?state=open&limit=50`).find((p) => p.head?.ref === branch && p.base?.ref === base)
+        err(`a pull request for branch "${branch}" into "${base}" already exists:`)
+        return out(found?.html_url ?? `https://${where.host}/${repo}/pulls`)
+      }
+      if (made.status < 200 || made.status >= 300) die(`${where.host}: could not open the pull request: HTTP ${made.status} ${made.text.slice(0, 300)}`)
+      return out(JSON.parse(made.text).html_url)
+    }
+    case 'list': case 'status': {
+      const { flags } = parse(more, ['web'])
+      const state = command === 'status' ? 'open' : String(flag(flags, 'state', 's') ?? 'open').toLowerCase()
+      let list = fj(where, 'GET', `${R}/pulls?state=${state === 'merged' ? 'closed' : state === 'all' ? 'all' : state}&limit=${Number(flag(flags, 'limit', 'L') ?? 30)}`)
+      if (state === 'merged') list = list.filter((p) => p.merged)
+      const author = flag(flags, 'author', 'A')
+      if (author && author !== '@me') list = list.filter((p) => p.user?.login === author)
+      if (flags.json !== undefined) return printJson(flags, list.map((p) => fjJson(p)))
+      if (!list.length) return out('No pull requests match.')
+      for (const p of list) out(`#${p.number}\t${p.title}\t${p.head?.ref}\t${fjState(p)}`)
+      return
+    }
+    case 'view': {
+      const { flags, rest } = parse(more, ['comments', 'c', 'web', 'w'])
+      const number = fjNumber(where, rest)
+      const p = fj(where, 'GET', `${R}/pulls/${number}`)
+      const reviews = fj(where, 'GET', `${R}/pulls/${number}/reviews`, undefined, { soft: true }) || []
+      const comments = (flags.comments || flags.c || flags.json !== undefined) ? (fj(where, 'GET', `${R}/issues/${number}/comments`, undefined, { soft: true }) || []) : []
+      const checks = fjChecks(where, p.head?.sha)
+      const latest = new Map()
+      for (const r of reviews) if (['APPROVED', 'REQUEST_CHANGES'].includes(r.state)) latest.set(r.user?.login, r.state)
+      const approvedBy = [...latest].filter(([, v]) => v === 'APPROVED').map(([k]) => k)
+      const changesBy = [...latest].filter(([, v]) => v === 'REQUEST_CHANGES').map(([k]) => k)
+      if (flags.json !== undefined) {
+        return printJson(flags, fjJson(p, {
+          reviewDecision: changesBy.length ? 'CHANGES_REQUESTED' : approvedBy.length ? 'APPROVED' : 'REVIEW_REQUIRED',
+          reviews: reviews.map((r) => ({ author: { login: r.user?.login }, state: r.state === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : r.state, body: r.body ?? '', submittedAt: r.submitted_at, commit: { oid: r.commit_id } })),
+          comments: comments.map((m) => ({ author: { login: m.user?.login }, body: m.body, createdAt: m.created_at, url: m.html_url })),
+          statusCheckRollup: checks.map((k) => ({ name: k.name, context: k.name, state: String(k.state).toUpperCase(), targetUrl: k.url, description: k.description })),
+        }))
+      }
+      out(`${p.title} #${p.number}\n${fjState(p)}${WIP.test(p.title) ? ' (draft)' : ''} · ${p.user?.login} wants to merge ${p.head?.ref} into ${p.base?.ref} · ${p.html_url}`)
+      if (p.merged) out(`Merged as ${p.merge_commit_sha}`)
+      out(`Reviews: ${approvedBy.length ? `approved by ${approvedBy.join(', ')}` : 'no approval yet'}${changesBy.length ? `; changes requested by ${changesBy.join(', ')}` : ''}`)
+      out(`Checks: ${checks.length ? checks.map((k) => `${k.name} ${k.state}`).join(', ') : 'none yet'}`)
+      if (p.body) out(`\n${p.body}`)
+      if (flags.comments || flags.c) for (const r of [...reviews.filter((r) => r.body || r.state !== 'COMMENT').map((r) => ({ at: r.submitted_at, text: `${r.user?.login} ${r.state}${r.body ? `: ${r.body}` : ''}` })), ...comments.map((m) => ({ at: m.created_at, text: `${m.user?.login}: ${m.body}` }))].sort((a, b) => String(a.at).localeCompare(String(b.at)))) out(`\n— ${r.text}`)
+      return
+    }
+    case 'diff': {
+      const { flags, rest } = parse(more, ['name-only', 'patch', 'color'])
+      const number = fjNumber(where, rest)
+      if (flags['name-only']) return out(fj(where, 'GET', `${R}/pulls/${number}/files?limit=200`).map((f) => f.filename).join('\n'))
+      const d = fj(where, 'GET', `${R}/pulls/${number}.diff`, undefined, { raw: true })
+      if (d.status !== 200) die(`${where.host}: could not read the diff: HTTP ${d.status}`)
+      return process.stdout.write(d.text.endsWith('\n') ? d.text : `${d.text}\n`)
+    }
+    case 'checks': {
+      const { flags, rest } = parse(more, ['watch', 'fail-fast', 'required'])
+      const number = fjNumber(where, rest)
+      const interval = Number(flag(flags, 'interval', 'i') ?? 10)
+      for (;;) {
+        const p = fj(where, 'GET', `${R}/pulls/${number}`)
+        const rows = fjChecks(where, p.head?.sha)
+        const bucket = (s) => (s === 'success' ? 'pass' : s === 'pending' ? 'pending' : s === 'warning' ? 'pass' : 'fail')
+        if (flags.json !== undefined) return printJson(flags, rows.map((k) => ({ name: k.name, state: String(k.state).toUpperCase(), bucket: bucket(k.state), link: k.url, description: k.description })))
+        const pending = rows.some((k) => k.state === 'pending') || (!rows.length && p.state === 'open')
+        const failed = rows.some((k) => bucket(k.state) === 'fail')
+        if (!flags.watch || !pending || (failed && flags['fail-fast'])) {
+          if (!rows.length) out('no checks reported yet (Hayabuild runs hayabuild.json on each push once the repository is linked)')
+          for (const k of rows) out(`${k.name}\t${bucket(k.state)}\t${k.url ?? ''}`)
+          process.exit(failed ? 1 : pending ? 8 : 0)
+        }
+        spawnSync('sleep', [String(interval)])
+      }
+    }
+    case 'comment': {
+      const { flags, rest } = parse(more, ['edit-last', 'web'])
+      const body = bodyOf(flags)
+      if (!body) die('gh pr comment needs --body (or --body-file) here.')
+      return out(fj(where, 'POST', `${R}/issues/${fjNumber(where, rest)}/comments`, { body }).html_url)
+    }
+    case 'review': {
+      const { flags, rest } = parse(more, ['approve', 'a', 'request-changes', 'r', 'comment', 'c'])
+      const event = flags.approve || flags.a ? 'APPROVED' : flags['request-changes'] || flags.r ? 'REQUEST_CHANGES' : flags.comment || flags.c ? 'COMMENT' : null
+      if (!event) die('gh pr review needs --approve, --request-changes or --comment.')
+      const number = fjNumber(where, rest)
+      const r = fj(where, 'POST', `${R}/pulls/${number}/reviews`, { event, body: bodyOf(flags) ?? '' }, { raw: true })
+      if (r.status === 422 && /own pull/i.test(r.text)) die(`Forgejo does not let an account approve its own pull request, and every agent here signs in as the same account (${(fj(where, 'GET', 'user', undefined, { soft: true }) || {}).login || 'this one'}). Ask a person to approve it on ${where.host}, or leave a --comment review.`)
+      if (r.status < 200 || r.status >= 300) die(`${where.host}: could not review #${number}: HTTP ${r.status} ${r.text.slice(0, 300)}`)
+      return out(`✓ ${event === 'APPROVED' ? 'Approved' : event === 'REQUEST_CHANGES' ? 'Requested changes to' : 'Reviewed'} pull request #${number}`)
+    }
+    case 'merge': {
+      const { flags, rest } = parse(more, ['squash', 's', 'merge', 'm', 'rebase', 'r', 'auto', 'delete-branch', 'd', 'admin', 'disable-auto'])
+      const number = fjNumber(where, rest)
+      if (flags['disable-auto']) { fj(where, 'DELETE', `${R}/pulls/${number}/merge`); return out(`✓ Auto-merge turned off for #${number}`) }
+      const Do = flags.rebase || flags.r ? 'rebase' : flags.merge || flags.m ? 'merge' : 'squash'
+      const p = fj(where, 'GET', `${R}/pulls/${number}`)
+      const body = { Do, delete_branch_after_merge: Boolean(flags['delete-branch'] || flags.d), ...(flags.auto ? { merge_when_checks_succeed: true } : {}) }
+      if (flag(flags, 'subject', 't')) body.MergeTitleField = flag(flags, 'subject', 't')
+      else if (Do === 'squash') body.MergeTitleField = `${p.title} (#${number})`
+      if (bodyOf(flags) !== undefined) body.MergeMessageField = bodyOf(flags)
+      const m = fj(where, 'POST', `${R}/pulls/${number}/merge`, body, { raw: true })
+      if (m.status >= 200 && m.status < 300) {
+        if (flags.auto) {
+          const after = fj(where, 'GET', `${R}/pulls/${number}`)
+          if (!after.merged) return out(`✓ Pull request #${number} will be merged (${Do}) when its checks pass.`)
+        }
+        return out(`✓ ${Do === 'squash' ? 'Squashed and merged' : Do === 'rebase' ? 'Rebased and merged' : 'Merged'} pull request #${number} (${p.title})`)
+      }
+      const why = (() => { try { return JSON.parse(m.text).message } catch { return m.text } })()
+      die(`Could not merge #${number}: HTTP ${m.status}${why ? `: ${String(why).slice(0, 300)}` : ''}${m.status === 405 ? '\n(Not mergeable yet: checks, required approvals or conflicts. gh pr merge --auto merges it when its checks pass.)' : ''}`)
+    }
+    case 'close': case 'reopen': {
+      const { flags, rest } = parse(more, ['delete-branch', 'd'])
+      const number = fjNumber(where, rest)
+      const p = fj(where, 'PATCH', `${R}/pulls/${number}`, { state: command === 'close' ? 'closed' : 'open' })
+      if (command === 'close' && (flags['delete-branch'] || flags.d)) fj(where, 'DELETE', `${R}/branches/${encodeURIComponent(p.head.ref)}`, undefined, { soft: true })
+      return out(`✓ ${command === 'close' ? 'Closed' : 'Reopened'} pull request #${number}`)
+    }
+    case 'ready': {
+      const { flags, rest } = parse(more, ['undo'])
+      const number = fjNumber(where, rest)
+      const p = fj(where, 'GET', `${R}/pulls/${number}`)
+      const title = flags.undo ? (WIP.test(p.title) ? p.title : `WIP: ${p.title}`) : p.title.replace(WIP, '')
+      if (title !== p.title) fj(where, 'PATCH', `${R}/pulls/${number}`, { title })
+      return out(`✓ ${flags.undo ? 'Converted to draft' : 'Marked as ready for review'} pull request #${number}`)
+    }
+    case 'edit': {
+      const { flags, rest } = parse(more)
+      const number = fjNumber(where, rest)
+      const patch = {}
+      if (flag(flags, 'title', 't') !== undefined) patch.title = flag(flags, 'title', 't')
+      if (bodyOf(flags) !== undefined) patch.body = bodyOf(flags)
+      if (flag(flags, 'base', 'B') !== undefined) patch.base = flag(flags, 'base', 'B')
+      return out(fj(where, 'PATCH', `${R}/pulls/${number}`, patch).html_url)
+    }
+    case 'checkout': {
+      const { rest } = parse(more, ['force', 'f', 'detach'])
+      const number = fjNumber(where, rest)
+      const p = fj(where, 'GET', `${R}/pulls/${number}`)
+      const local = p.head?.repo?.full_name === repo ? p.head.ref : `pr-${number}`
+      git(['fetch', '-q', 'origin', `+refs/pull/${number}/head:refs/heads/${local}`])
+      if (local === p.head.ref) git(['branch', '-q', `--set-upstream-to=origin/${local}`, local], { quiet: true, optional: true })
+      git(['switch', '-q', local])
+      return out(`Switched to branch '${local}' (#${number} at ${String(p.head?.sha).slice(0, 7)})`)
+    }
+    default: die(`gh pr ${command ?? ''} is not available for Forgejo here: gh pr create/list/status/view/diff/checks/comment/review/merge/close/reopen/ready/edit/checkout.`, 2)
+  }
+}
+
+function fjIssue(where, command, more) {
+  const R = `repos/${where.repo}`
+  const { flags, rest } = parse(more, ['web', 'comments', 'c'])
+  const n = () => { const m = /(\d+)\/?$/.exec(rest[0] ?? ''); if (!m) die('name the issue\'s number'); return Number(m[1]) }
+  switch (command) {
+    case 'create': {
+      const title = flag(flags, 'title', 't')
+      if (!title) die('gh issue create needs --title here.')
+      return out(fj(where, 'POST', `${R}/issues`, { title, body: bodyOf(flags) ?? '' }).html_url)
+    }
+    case 'list': {
+      const list = fj(where, 'GET', `${R}/issues?type=issues&state=${String(flag(flags, 'state', 's') ?? 'open').toLowerCase()}&limit=${Number(flag(flags, 'limit', 'L') ?? 30)}`)
+      if (flags.json !== undefined) return printJson(flags, list.map((i) => ({ number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(), url: i.html_url, author: { login: i.user?.login }, createdAt: i.created_at })))
+      if (!list.length) return out('No issues match.')
+      for (const i of list) out(`#${i.number}\t${i.title}\t${i.state.toUpperCase()}`)
+      return
+    }
+    case 'view': {
+      const i = fj(where, 'GET', `${R}/issues/${n()}`)
+      if (flags.json !== undefined) return printJson(flags, { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(), url: i.html_url, author: { login: i.user?.login } })
+      out(`${i.title} #${i.number}\n${i.state.toUpperCase()} · ${i.user?.login} · ${i.html_url}\n\n${i.body || ''}`)
+      if (flags.comments || flags.c) for (const m of fj(where, 'GET', `${R}/issues/${i.number}/comments`)) out(`\n— ${m.user?.login}: ${m.body}`)
+      return
+    }
+    case 'comment': {
+      const body = bodyOf(flags)
+      if (!body) die('gh issue comment needs --body here.')
+      return out(fj(where, 'POST', `${R}/issues/${n()}/comments`, { body }).html_url)
+    }
+    case 'close': case 'reopen': {
+      const number = n()
+      fj(where, 'PATCH', `${R}/issues/${number}`, { state: command === 'close' ? 'closed' : 'open' })
+      return out(`✓ ${command === 'close' ? 'Closed' : 'Reopened'} issue #${number}`)
+    }
+    default: die(`gh issue ${command ?? ''} is not available for Forgejo here: create, list, view, comment, close, reopen.`, 2)
+  }
+}
+
+/** gh api on Forgejo: the same paths (/api/v1 is GitHub-shaped), {owner} and {repo} filled in from this clone. */
+function fjApi(where, args) {
+  const { flags, rest } = parse(args, ['paginate', 'include', 'i', 'silent'])
+  const [owner, name] = where.repo.split('/')
+  const path = (rest[0] || '').replace(/\{owner\}/g, owner).replace(/\{repo\}/g, name).replace(/^\/?(api\/v1\/)?/, '')
+  if (!path) die('gh api <path>')
+  const fields = {}
+  const collect = (value, typed) => {
+    for (const pair of [].concat(value ?? [])) {
+      const i = String(pair).indexOf('=')
+      const k = String(pair).slice(0, i), v = String(pair).slice(i + 1)
+      fields[k] = typed ? (v === 'true' ? true : v === 'false' ? false : v === 'null' ? null : /^-?\d+$/.test(v) ? Number(v) : v.startsWith('@') ? readFileSync(v.slice(1), 'utf8') : v) : v
+    }
+  }
+  // parse keeps the last of repeated flags: read every -f/-F from args directly.
+  for (let i = 0; i < args.length; i++) {
+    if (['-f', '--raw-field'].includes(args[i])) collect(args[++i], false)
+    else if (['-F', '--field'].includes(args[i])) collect(args[++i], true)
+    else if (/^--raw-field=/.test(args[i])) collect(args[i].slice(12), false)
+    else if (/^--field=/.test(args[i])) collect(args[i].slice(8), true)
+  }
+  const input = flags.input !== undefined ? JSON.parse(flags.input === '-' ? readFileSync(0, 'utf8') : readFileSync(flags.input, 'utf8')) : undefined
+  const hasBody = input !== undefined || Object.keys(fields).length > 0
+  const method = String(flag(flags, 'method', 'X') ?? (hasBody ? 'POST' : 'GET')).toUpperCase()
+  let target = path
+  if (method === 'GET' && Object.keys(fields).length) target += `${target.includes('?') ? '&' : '?'}${new URLSearchParams(fields)}`
+  const r = fj(where, method, target, method === 'GET' ? undefined : (input ?? (hasBody ? fields : undefined)), { raw: true })
+  if (flags.silent) process.exit(r.status >= 200 && r.status < 300 ? 0 : 1)
+  const jq = flag(flags, 'jq', 'q')
+  if (jq && r.status >= 200 && r.status < 300) {
+    const run = spawnSync('jq', ['-r', jq], { input: r.text, encoding: 'utf8' })
+    if (run.error) die('--jq needs jq installed here')
+    process.stdout.write(run.stdout)
+    process.exit(run.status ?? 0)
+  }
+  if (r.text) out(r.text)
+  if (r.status < 200 || r.status >= 300) { err(`gh: HTTP ${r.status} (${where.host})`); process.exit(1) }
+}
+
+// ---------- gh repo create ----------
+
+/**
+ * gh repo create on a git server that is not GitHub: artifacts:<owner>/<name> (Hayabuild makes it on Cloudflare
+ * Artifacts) or <forgejo host>/<owner>/<name>. --source <dir> sets that folder's remote; --push pushes its branch.
+ * Anything else is GitHub's, for the real gh.
+ */
+function repoCreate(args) {
+  const { flags, rest } = parse(args, ['private', 'public', 'internal', 'push', 'clone', 'c', 'add-readme', 'disable-issues', 'disable-wiki', 'template'])
+  const target = rest[0]
+  const fjTarget = forgejoRepo(target)
+  if (!fjTarget && !/^artifacts:/.test(target || '')) return passthrough(['repo', 'create', ...args])
+  const description = flag(flags, 'description', 'd') ?? ''
+  const source = flag(flags, 'source', 's')
+  const remoteName = flag(flags, 'remote', 'r') ?? 'origin'
+  if (source !== undefined) process.chdir(resolve(source))
+  if (source !== undefined && !gitQuiet(['rev-parse', '--git-dir'])) die(`${source} is not a git repository: git init, commit, then gh repo create … --source ${source} --push`)
+
+  if (fjTarget) {
+    const where = { backend: 'forgejo', ...fjTarget }
+    const [owner, name] = fjTarget.repo.split('/')
+    const me = fj(where, 'GET', 'user')
+    const body = { name, description, private: !flags.public, auto_init: Boolean(flags['add-readme']), default_branch: 'main' }
+    const made = fj(where, 'POST', owner.toLowerCase() === String(me.login).toLowerCase() ? 'user/repos' : `orgs/${owner}/repos`, body, { raw: true })
+    let repo
+    if (made.status === 409) { repo = fj(where, 'GET', `repos/${fjTarget.repo}`); err(`${fjTarget.host}/${fjTarget.repo} already exists: using it.`) }
+    else if (made.status >= 200 && made.status < 300) repo = JSON.parse(made.text)
+    else die(`${fjTarget.host}: could not create ${fjTarget.repo}: HTTP ${made.status} ${made.text.slice(0, 300)}${made.status === 403 ? `\n(${me.login} may not create repositories under ${owner}: a person with owner rights there grants it.)` : ''}`)
+    const remote = repo.clone_url
+    if (source !== undefined) {
+      if (gitQuiet(['config', '--get', `remote.${remoteName}.url`]) !== null) git(['remote', 'set-url', remoteName, remote])
+      else git(['remote', 'add', remoteName, remote])
+      if (flags.push) git(['push', '-q', '-u', remoteName, 'HEAD'])
+    } else if (flags.clone || flags.c) git(['clone', '-q', remote, name])
+    return out(`${repo.html_url}${source !== undefined ? `\n${remoteName}: ${remote}${flags.push ? ' (pushed)' : ''}` : ''}`)
+  }
+
+  const made = bridge('repo_create', { name: target.replace(/^artifacts:/, ''), description })
+  if (!made.created) err(`${made.repo} already exists: using it.`)
+  if (source !== undefined) {
+    // This clone's agent key, kept so that later gh calls here use the same fork.
+    git(['config', 'hayabuild.agent', agentKey()])
+    const previous = gitQuiet(['config', '--get', 'remote.origin.url'])
+    if (previous && !onArtifacts(previous)) git(['remote', 'rename', 'origin', 'previous'], { quiet: true, optional: true })
+    const fork = setup(bridge('where', { repo: made.repo, agent: agentKey() }))
+    if (!flags.push) return out(`${made.repo}\nupstream: ${fork.upstreamRemote}\norigin: ${fork.remote} (your fork)\nEmpty: gh repo create ${target} --source . --push gives it its first branch.`)
+    // The first branch: pushed to the fork, then copied to the empty repository by Hayabuild (nobody writes it directly).
+    git(['push', '-q', 'origin', `HEAD:refs/heads/${made.defaultBranch}`])
+    const seeded = bridge('repo_seed', { repo: made.repo, agent: agentKey() })
+    git(['fetch', '-q', 'upstream'], { quiet: true, optional: true })
+    const branch = gitQuiet(['branch', '--show-current'])
+    if (branch === made.defaultBranch) git(['branch', '-q', `--set-upstream-to=upstream/${made.defaultBranch}`], { quiet: true, optional: true })
+    return out(`${made.repo}\nupstream: ${fork.upstreamRemote} (${seeded.branch} at ${seeded.sha.slice(0, 7)})\norigin: ${fork.remote} (your fork)\nFrom here: branch, commit, gh pr create.`)
+  }
+  return out(`${made.repo}\nremote: ${made.remote}\nEmpty: from your project folder, gh repo create ${target} --source . --push puts the first branch there.`)
+}
+
 // ---------- main ----------
 
 const args = process.argv.slice(2)
 if (args[0] === 'install') { install(); process.exit(0) }
 if (args[0] === 'auth' && args[1] === 'git-credential') { credential(args.slice(2)); process.exit(0) }
 if (args[0] === 'repo' && args[1] === 'clone') { clone(args.slice(2)); process.exit(0) }
+if (args[0] === 'repo' && args[1] === 'create') { repoCreate(args.slice(2)); process.exit(0) }
 if (args[0] === 'hayabuild') {
   const [, command, value] = args
   if (command === 'import') { if (!value) die('gh hayabuild import <owner/name>'); out(JSON.stringify(bridge('import', { from: value }), null, 2)); process.exit(0) }
@@ -496,6 +927,7 @@ if (['auth', 'config', 'extension', 'alias', 'completion', 'help', 'version', '-
 const { flags: top } = parse(args.filter((a, i) => a === '-R' || a === '--repo' || a.startsWith('--repo=') || args[i - 1] === '-R' || args[i - 1] === '--repo'))
 const repoFlag = flag(top, 'repo', 'R')
 const where = locate(repoFlag)
-if (where.backend === 'artifacts') artifacts(where, args.filter((a, i) => !(a === '-R' || a === '--repo' || a.startsWith('--repo=') || args[i - 1] === '-R' || args[i - 1] === '--repo')))
+if (where.backend === 'forgejo') forgejo(where, args.filter((a, i) => !(a === '-R' || a === '--repo' || a.startsWith('--repo=') || args[i - 1] === '-R' || args[i - 1] === '--repo')))
+else if (where.backend === 'artifacts') artifacts(where, args.filter((a, i) => !(a === '-R' || a === '--repo' || a.startsWith('--repo=') || args[i - 1] === '-R' || args[i - 1] === '--repo')))
 else if (where.backend === 'unreachable') unreachable()
 else passthrough(args)
