@@ -920,6 +920,14 @@ if (args[0] === 'repo' && args[1] === 'clone') { clone(args.slice(2)); process.e
 if (args[0] === 'repo' && args[1] === 'create') { repoCreate(args.slice(2)); process.exit(0) }
 if (args[0] === 'hayabuild') {
   const [, command, value] = args
+  if (command === 'mirror') {
+    if (value !== 'off') die('gh hayabuild mirror off   (GitHub stops being this repository\'s mirror)')
+    const where = locate()
+    if (where.backend !== 'artifacts') die(`This clone is on ${where.backend}: there is no Hayabuild mirror to turn off.`)
+    const r = bridge('mirror_off', { repo: where.repo })
+    out(r.detachedFrom ? `${r.repo} no longer mirrors to github.com/${r.detachedFrom}; gh in a GitHub clone of it uses GitHub again.` : `${r.repo} had no mirror.`)
+    process.exit(0)
+  }
   if (command === 'import') { if (!value) die('gh hayabuild import <owner/name>'); out(JSON.stringify(bridge('import', { from: value }), null, 2)); process.exit(0) }
   const where = locate()
   if (command === 'setup') { if (where.backend !== 'artifacts') die(`This clone is on ${where.backend}: nothing to set up.`); const f = setup(where); out(`origin: ${f.remote} (your fork)\nupstream: ${f.upstreamRemote}`); process.exit(0) }
