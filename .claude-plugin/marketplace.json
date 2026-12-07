@@ -10,7 +10,7 @@
     {
       "name": "hayabuild",
       "source": "./plugins/hayabuild",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "description": "Fast Mac builds your agent drives: build and test iOS, macOS and watchOS apps on Apple silicon Macs with warm caches, try the app in a live cloud simulator, read the result and the log, and ship to TestFlight."
     }
   ]

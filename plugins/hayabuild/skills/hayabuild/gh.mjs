@@ -313,7 +313,7 @@ function artifacts(where, args) {
     const { flags } = parse(more, ['web', 'w'])
     const view = { nameWithOwner: repo, url: where.upstreamRemote, defaultBranchRef: { name: where.defaultBranch }, sshUrl: null, isFork: false, mirror: where.mirror, movedFrom: where.movedFrom, fork: where.fork }
     if (flags.json !== undefined) return printJson(flags, view)
-    return out(`${repo}\nremote: ${where.upstreamRemote}\ndefault branch: ${where.defaultBranch}${where.mirror ? `\nmirrored (one way) to github.com/${where.mirror}` : ''}${where.fork ? `\nyour fork: ${where.fork.remote}` : ''}`)
+    return out(`${repo}\nremote: ${where.upstreamRemote}\ndefault branch: ${where.defaultBranch}${where.mirror ? `\nmirrored (one way) to github.com/${where.mirror}${where.mirrorError ? ` (last push failed: ${where.mirrorError})` : ''}` : ''}${where.fork ? `\nyour fork: ${where.fork.remote}` : ''}`)
   }
   if (group === 'repo' && command === 'fork') { const f = setup(where); return out(`Your fork: ${f.remote} (origin); upstream: ${f.upstreamRemote}.`) }
   if (group === 'repo' && command === 'sync') { git(['fetch', 'upstream']); return out(`Fetched upstream. Bring your branch up to date: git rebase upstream/${where.defaultBranch}`) }
@@ -428,8 +428,12 @@ function artifacts(where, args) {
       git(['config', '--replace-all', `credential.${remoteBase(forkRemote)}.helper`, ''], { quiet: true, optional: true })
       git(['config', '--add', `credential.${remoteBase(forkRemote)}.helper`, helper], { quiet: true, optional: true })
       git(['config', `credential.${remoteBase(forkRemote)}.useHttpPath`, 'true'], { quiet: true, optional: true })
-      const local = c.author === agent ? c.branch : `pr-${c.number}`
+      // Like gh: the head branch's own name, unless a local branch of that name is something else.
+      const mine = git(['config', '--get', `branch.${c.branch}.hayabuildPr`], { quiet: true, optional: true })
+      const taken = git(['rev-parse', '-q', '--verify', `refs/heads/${c.branch}`], { quiet: true, optional: true })
+      const local = c.author === agent || !taken || mine === String(c.number) ? c.branch : `pr-${c.number}`
       git(['fetch', '-q', forkRemote, `+refs/heads/${c.branch}:refs/heads/${local}`])
+      git(['config', `branch.${local}.hayabuildPr`, String(c.number)], { quiet: true, optional: true })
       git(['switch', '-q', local])
       return out(`Switched to branch '${local}' (#${c.number} at ${c.head.slice(0, 7)})`)
     }

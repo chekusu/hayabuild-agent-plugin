@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const SLUG = "hayabuild";
 const TOOL_PREFIX = "hayabuild";
 const API_URL = "https://api.haya.build";
